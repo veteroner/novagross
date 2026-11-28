@@ -3,6 +3,21 @@ import { normalizeTrCityDistrict } from './tr-address'
 
 type JsonObject = Record<string, unknown>
 
+class CargoRejected extends Error {
+  constructor(message: string, readonly step: string) {
+    super(message)
+  }
+}
+
+export function kolayGelsinEventDate(value: string): string | null {
+  const local = /^(\d{2})[./](\d{2})[./](\d{4})[ T](\d{2}:\d{2}(?::\d{2})?)$/.exec(value)
+  const iso = local ? `${local[3]}-${local[2]}-${local[1]}T${local[4]}+03:00` : value
+  if (!/^\d{4}-\d{2}-\d{2}T/.test(iso)) return null
+  const zoned = /(?:Z|[+-]\d{2}:\d{2})$/i.test(iso) ? iso : `${iso}+03:00`
+  const timestamp = Date.parse(zoned)
+  return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : null
+}
+
 function record(value: unknown): JsonObject {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as JsonObject : {}
 }
@@ -202,7 +217,7 @@ export class KolayGelsinClient {
         return raw
       }
       console.error(`[kolaygelsin] ${step} reddedildi:`, redactedBody(text))
-      throw new Error(`Kolay Gelsin ${step} isteğini kabul etmedi${carrierMessage(envelope, text)}.`)
+      throw new CargoRejected(`Kolay Gelsin ${step} isteğini kabul etmedi${carrierMessage(envelope, text)}.`, step)
     }
     return field(envelope, 'result') ?? raw
   }
@@ -290,6 +305,61 @@ export class KolayGelsinClient {
     return this.shipmentResult(result)
   }
 
+  async createReturnShipment(
+    data: Pick<UnifiedShipmentRequest,
+      'senderName' | 'senderAddress' | 'senderCity' | 'senderDistrict' | 'senderPhone' |
+      'receiverCity' | 'receiverDistrict' | 'receiverPhone'>,
+    referenceNo: string,
+    claimDispatch: () => Promise<boolean>,
+  ) {
+    const sender = required(data.senderName, 200, 'gönderici adı')
+    const address = required(data.senderAddress, 225, 'gönderici adresi')
+    const senderPhone = phone(data.senderPhone)
+    const receiverPhone = phone(data.receiverPhone)
+    const recover = () => this.cargo('GETBARCODE', { referenceNo, barcodeLabelType: 1, barcodeVersion: 'V2' })
+    let result: JsonObject
+    const [origin, destination] = await Promise.all([
+      this.district(data.senderCity, data.senderDistrict),
+      this.district(data.receiverCity, data.receiverDistrict),
+    ])
+    if (await claimDispatch()) {
+      try {
+        result = await this.cargo('SETDELIVERY', {
+          DeliveryType: 2,
+          ReferenceNo: referenceNo,
+          Sender: sender,
+          SenderAddress: address,
+          SenderCityId: origin.cityId,
+          SenderDistrictId: origin.districtId,
+          SenderGSM: senderPhone,
+          ReceiverCityId: destination.cityId,
+          ReceiverDistrictId: destination.districtId,
+          ReceiverPhone: receiverPhone,
+          PaymentType: 1,
+          CollectionType: 0,
+          CollectionPrice: 0,
+          ServiceType: 1,
+          BarcodeLabelType: 1,
+          BarcodeVersion: 'V2',
+          Products: [{ Count: 1, ProductCode: '', Description: '', Deci: 0 }],
+        })
+      } catch (error) {
+        if (error instanceof CargoRejected) throw error
+        result = await recover().catch(() => { throw error })
+      }
+      if (!str(field(result, 'barcode'))) result = await recover()
+    } else {
+      result = await recover()
+    }
+    const shipment = this.shipmentResult(result)
+    const barcode = str(field(result, 'barcode')).replace(/^data:image\/png;base64,/i, '')
+    if (!/^iVBORw0KGgo[A-Za-z0-9+/]+={0,2}$/.test(barcode) &&
+        !/^JVBER[A-Za-z0-9+/]+={0,2}$/.test(barcode)) {
+      throw new Error('Kolay Gelsin yazdırılabilir iade barkodu dönmedi.')
+    }
+    return { ...shipment, barcode }
+  }
+
   private shipmentResult(result: JsonObject) {
     const trackingNumber = str(field(result, 'trackingNumber') ?? field(result, 'trackingNo'))
     if (!/^\d{4,32}$/.test(trackingNumber)) throw new Error('Kolay Gelsin takip numarası dönmedi. Tekrar denemeden önce iş emrini portalda kontrol edin.')
@@ -317,9 +387,15 @@ export class KolayGelsinClient {
   }
 
   async trackShipment(trackingNumber: string, referenceNo?: string): Promise<UnifiedTrackingResponse> {
-    const query = new URLSearchParams(referenceNo ? { referenceNo } : { trackingNumber })
-    const result = await this.cargo(`TRACKDELIVERY?${query}`)
-    if (referenceNo && str(field(result, 'trackingNo') ?? field(result, 'trackingNumber')) !== trackingNumber) {
+    const query = new URLSearchParams({ trackingNumber })
+    let result
+    try {
+      result = await this.cargo(`TRACKDELIVERY?${query}`)
+    } catch (error) {
+      if (!referenceNo || !(error instanceof CargoRejected) || error.step !== 'takip') throw error
+      result = await this.cargo(`TRACKDELIVERY?${new URLSearchParams({ referenceNo })}`)
+    }
+    if (str(field(result, 'trackingNo') ?? field(result, 'trackingNumber')) !== trackingNumber) {
       throw new Error('Kolay Gelsin takip numarası bu siparişle eşleşmedi.')
     }
     const code = Number(field(result, 'state'))
@@ -331,6 +407,7 @@ export class KolayGelsinClient {
       status: status(code),
       statusDescription: str(field(result, 'stateText')) || 'Gönderi durumu alınamadı',
       estimatedDelivery: str(field(result, 'deliveryPlannedDate')) || undefined,
+      updatedAt: str(field(result, 'updateDate')) || undefined,
       history: Array.isArray(entries) ? entries.map(entry => {
         const row = record(entry)
         return { date: str(field(row, 'statusDate')), location: '', status: status(Number(field(row, 'statusId'))), description: str(field(row, 'description') ?? field(row, 'status')) }

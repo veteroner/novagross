@@ -10,7 +10,7 @@ export type ReturnDecision = 'approve' | 'reject'
 /**
  * Satıcı iade talebini onaylar / reddeder.
  * Yetki DB'de: approve/reject_return_request RPC'leri mağaza 'manager'+ üyesine izin verir.
- * Onayda MNG iade kargosu (best-effort) üretilir; müşteriye e-posta kuyruğa atılır.
+ * Onayda iade kargosu (best-effort) üretilir; müşteriye e-posta kuyruğa atılır.
  * Para iadesi (iyzico) admin tarafında yapılır.
  */
 export async function decideReturn(

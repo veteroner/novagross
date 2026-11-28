@@ -72,6 +72,7 @@ export interface UnifiedTrackingResponse {
     description: string
   }>
   estimatedDelivery?: string
+  updatedAt?: string
 }
 
 export class CargoService {
@@ -404,3 +405,5 @@ export {
 } from './address-format'
 export type { StructuredAddress, AddressLike } from './address-format'
 export { generateReturnShipment } from './return-shipment'
+
+export { syncKolayGelsinShipment } from './sync-kolay-gelsin'

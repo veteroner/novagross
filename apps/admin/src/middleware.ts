@@ -25,6 +25,7 @@ const CRON_ROUTE_PREFIXES = [
   '/api/marketing/weekly-seller-insights',
   '/api/marketing/abandoned-cart-reminders',
   '/api/cargo/sync-shipment-status',
+  '/api/cargo/sync-kolay-gelsin',
   '/api/cargo/reconcile-invoices',
   '/api/cargo/sync-delivery-problems',
   '/api/invoices/reminders',

@@ -6,7 +6,6 @@ import { Loader2, AlertCircle, X, CheckCircle } from 'lucide-react'
 import { createCustomerClaim, type ClaimType } from './claim-actions'
 
 const CLAIM_OPTIONS: Array<{ value: ClaimType; label: string }> = [
-  { value: 'return', label: 'İade' },
   { value: 'exchange', label: 'Değişim' },
   { value: 'damage', label: 'Hasarlı Ürün' },
   { value: 'missing', label: 'Eksik Ürün' },
@@ -23,7 +22,7 @@ export function ClaimButton({
   existingClaim: { id: string; status: string; claim_type: string } | null
 }) {
   const [open, setOpen] = useState(false)
-  const [claimType, setClaimType] = useState<ClaimType>('return')
+  const [claimType, setClaimType] = useState<ClaimType>('exchange')
   const [reason, setReason] = useState('')
   const [description, setDescription] = useState('')
   const [error, setError] = useState<string | null>(null)

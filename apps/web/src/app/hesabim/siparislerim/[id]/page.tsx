@@ -53,8 +53,10 @@ export default async function OrderDetailPage({
       shipment:order_shipments(
         tracking_number,
         tracking_url,
+        shipped_at,
         carrier:shipping_carriers(
-          name
+          name,
+          code
         )
       )
     `)
@@ -102,6 +104,13 @@ export default async function OrderDetailPage({
 
   // Show claim button only after a sensible state (shipped or delivered)
   const claimsAllowed = ['shipped', 'delivered'].includes(order.status ?? '')
+
+  const returnsAllowed = order.status === 'delivered'
+    && Boolean(order.delivered_at)
+    && Boolean(order.return_deadline && Date.parse(order.return_deadline) > Date.now())
+  const { data: returns } = await (supabase as any).from('return_requests')
+    .select('order_item_id').eq('order_id', order.id).in('status', ['pending', 'approved', 'refunded'])
+  const returnedItems = new Set((returns ?? []).map((request: { order_item_id: string }) => request.order_item_id))
 
   // Faturalar: sipariş birden fazla mağazadan ürün içerebilir, her mağaza
   // kendi kalemleri için ayrı fatura yükler (order_id, store_id anahtarı).
@@ -190,7 +199,11 @@ export default async function OrderDetailPage({
                 <CopyTrackingButton trackingNumber={order.shipment[0].tracking_number} />
               </div>
               {(() => {
-                const safeHref = safeExternalUrl(order.shipment[0].tracking_url)
+                const shipment = order.shipment[0]
+                if (shipment.carrier?.code === 'kolaygelsin' && !shipment.shipped_at) {
+                  return <p className="mt-1 text-sm text-muted-foreground">Kargo teslim alındığında takip bağlantısı açılır.</p>
+                }
+                const safeHref = safeExternalUrl(shipment.tracking_url)
                 return safeHref ? (
                   <Button variant="link" className="p-0 h-auto mt-1" asChild>
                     <a href={safeHref} target="_blank" rel="noopener noreferrer">
@@ -198,8 +211,8 @@ export default async function OrderDetailPage({
                     </a>
                   </Button>
                 ) : (
-                  <Button variant="link" className="p-0 h-auto mt-1">
-                    Kargo Takip →
+                  <Button variant="link" className="p-0 h-auto mt-1" asChild>
+                    <Link href={`/kargo-takip/${encodeURIComponent(shipment.tracking_number ?? '')}`}>Kargo Takip →</Link>
                   </Button>
                 )
               })()}
@@ -233,6 +246,11 @@ export default async function OrderDetailPage({
                   <div className="flex-1">
                     <h4 className="font-medium">{item.name}</h4>
                     <p className="text-sm text-muted-foreground">Adet: {item.quantity}</p>
+                    {returnedItems.has(item.id) ? (
+                      <Link className="mt-1 block text-sm underline" href="/hesabim/iadelerim">İade talebini görüntüle</Link>
+                    ) : returnsAllowed ? (
+                      <Link className="mt-1 block text-sm underline" href={`/hesabim/siparislerim/${order.id}/iade-talep-et/${item.id}`}>İade Talep Et</Link>
+                    ) : null}
                     {(claimsAllowed || existingClaim) && (
                       <div className="mt-1">
                         <ClaimButton

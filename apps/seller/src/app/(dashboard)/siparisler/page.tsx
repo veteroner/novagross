@@ -687,10 +687,14 @@ export default function SellerOrders() {
                       <div className="flex items-center gap-2 mb-1">
                         <span>Durum:</span>
                         {(() => {
-                          const meta = shipmentStatusMeta(shipmentsByOrderId[orderItem.order.id].status)
+                          const shipment = shipmentsByOrderId[orderItem.order.id]
+                          const meta = shipmentStatusMeta(shipment.status)
+                          const label = shipment.provider_code === 'kolaygelsin' && shipment.status === 'preparing' && shipment.tracking_number
+                            ? 'Kargoya Hazır'
+                            : meta.label
                           return (
                             <span className={`text-xs font-medium px-2 py-0.5 rounded-full ${meta.cls}`}>
-                              {meta.label}
+                              {label}
                             </span>
                           )
                         })()}
@@ -702,7 +706,11 @@ export default function SellerOrders() {
                         <div>İrsaliye No: <span className="font-mono">{shipmentsByOrderId[orderItem.order.id].bill_of_landing_id}</span></div>
                       )}
                       {(() => {
-                        const tu = safeExternalUrl(shipmentsByOrderId[orderItem.order.id].tracking_url)
+                        const shipment = shipmentsByOrderId[orderItem.order.id]
+                        if (shipment.provider_code === 'kolaygelsin' && !shipment.shipped_at) {
+                          return <p>Kargo teslim alındığında takip bağlantısı açılır.</p>
+                        }
+                        const tu = safeExternalUrl(shipment.tracking_url)
                         return tu ? (
                           <a className="text-blue-600 underline" href={tu} target="_blank" rel="noreferrer">Takip Linki</a>
                         ) : null

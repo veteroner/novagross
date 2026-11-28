@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { pickDistrict, findMessage, redactedBody, loginToken, fitKolayGelsinLabel } from './kolay-gelsin'
+import { pickDistrict, findMessage, redactedBody, loginToken, fitKolayGelsinLabel, KolayGelsinClient, kolayGelsinEventDate } from './kolay-gelsin'
 
 test('pickDistrict: { cityId, districts[] } biçimi', () => {
   assert.deepEqual(
@@ -63,4 +63,63 @@ test('fitKolayGelsinLabel: uzun referans barkodu metne binmeyecek şekilde daral
 test('fitKolayGelsinLabel: sığan kısa referansa dokunmaz', () => {
   const zpl = '^XA^FO50,10,^BY2,2,^BC,62,N,N,N,A^FD2601734273^FS^XZ'
   assert.equal(fitKolayGelsinLabel(zpl), zpl)
+})
+
+test('Kolay Gelsin teslim saati Türkiye saatinden UTC’ye çevrilir', () => {
+  assert.equal(kolayGelsinEventDate('28/11/2026 13:16:00'), '2026-11-28T10:16:00.000Z')
+  assert.equal(kolayGelsinEventDate('2026-11-28T13:16:00+03:00'), '2026-11-28T10:16:00.000Z')
+  assert.equal(kolayGelsinEventDate(''), null)
+})
+
+test('Kolay Gelsin takip numarasıyla sorgular, iade barkodunu aynı referansla geri alır', async (t) => {
+  const saved = { ...process.env }
+  Object.assign(process.env, {
+    KOLAY_GELSIN_API_URL: 'https://apiintg.kolaygelsin.com',
+    KOLAY_GELSIN_API_USERNAME: 'test',
+    KOLAY_GELSIN_API_PASSWORD: 'test',
+  })
+  t.after(() => {
+    for (const name of ['KOLAY_GELSIN_API_URL', 'KOLAY_GELSIN_API_USERNAME', 'KOLAY_GELSIN_API_PASSWORD']) {
+      if (saved[name] === undefined) delete process.env[name]
+      else process.env[name] = saved[name]
+    }
+  })
+
+  const dispatches: Array<Record<string, unknown>> = []
+  const barcode = 'iVBORw0KGgoAAAAB'
+  t.mock.method(globalThis, 'fetch', async (input: URL, options?: RequestInit) => {
+    if (input.pathname.endsWith('LoginAES')) return Response.json({ result: 'test-token-long-enough' })
+    if (input.pathname.endsWith('TRACKDELIVERY')) {
+      assert.equal(input.searchParams.get('trackingNumber'), '1234567')
+      return Response.json({ result: { state: 111, trackingNo: 1234567, updateDate: '28.11.2026 13:16:00' } })
+    }
+    if (input.pathname.endsWith('GetCityDistricts')) {
+      return Response.json({ result: { cityId: 6, districtId: 123 } })
+    }
+
+    const body = JSON.parse(String(options?.body))
+    if (input.pathname.endsWith('SETDELIVERY')) dispatches.push(body)
+    else {
+      assert.equal(input.pathname, '/api/Cargo/GETBARCODE')
+      assert.equal(body.referenceNo, 'IADE-test')
+    }
+    return Response.json({ result: { trackingNumber: '7654321', barcode } })
+  })
+
+  const client = new KolayGelsinClient()
+  const tracking = await client.trackShipment('1234567', 'NG-test')
+  assert.equal(tracking.status, 'delivered')
+  const address = {
+    senderName: 'Müşteri', senderAddress: 'Örnek Mahalle', senderCity: 'Ankara',
+    senderDistrict: 'Yenimahalle', senderPhone: '5551112233',
+    receiverCity: 'Ankara', receiverDistrict: 'Sincan', receiverPhone: '3121112233',
+  }
+  const result = await client.createReturnShipment(address, 'IADE-test', async () => true)
+  const recovered = await client.createReturnShipment(address, 'IADE-test', async () => false)
+  assert.equal(result.barcode, barcode)
+  assert.equal(recovered.trackingNumber, result.trackingNumber)
+  assert.equal(dispatches.length, 1)
+  assert.equal(dispatches[0].DeliveryType, 2)
+  assert.equal(dispatches[0].ReferenceNo, 'IADE-test')
+  assert.equal(dispatches[0].CollectionType, 0)
 })

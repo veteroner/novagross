@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
-import { cargoService, isKolayGelsinEnabledForStore, type CargoProvider } from '@novagross/cargo'
+import { cargoService, isKolayGelsinEnabledForStore, syncKolayGelsinShipment, type CargoProvider } from '@novagross/cargo'
 import { assertSellerOwnsOrder } from '@/lib/order-ownership'
 import { createServiceRoleClient } from '@/lib/supabase/service'
 import { fullAddressLine } from '@novagross/cargo/address'
@@ -346,41 +346,13 @@ export async function PATCH(request: NextRequest, { params }: { params: { orderI
         return NextResponse.json({ error: 'Bu mağazada Kolay Gelsin bağlantısı etkin değil' }, { status: 403 })
       }
       const { data: shipment, error } = await (supabase as any).from('order_shipments')
-        .select('id, status, tracking_number, shipped_at, delivered_at')
+        .select('id, order_id, tracking_number')
         .eq('order_id', params.orderId).eq('provider_code', 'kolaygelsin').maybeSingle()
       if (error || !shipment?.tracking_number) {
         return NextResponse.json({ error: 'Kolay Gelsin iş emri bulunamadı' }, { status: 404 })
       }
-      const tracking = await cargoService.trackShipment('kolaygelsin', shipment.tracking_number, `NG-${params.orderId}`)
-      if (!tracking.success) return NextResponse.json({ error: tracking.statusDescription }, { status: 502 })
-
-      const statusMap: Record<string, ShipmentStatus> = {
-        in_transit: 'in_transit', out_for_delivery: 'out_for_delivery', delivered: 'delivered',
-        cancelled: 'failed', returned: 'returned',
-      }
-      const status = statusMap[tracking.status]
-      if (!status || (['delivered', 'failed', 'returned'].includes(shipment.status) && status !== shipment.status)) {
-        return NextResponse.json({ success: true, description: tracking.statusDescription })
-      }
-
-      const now = new Date().toISOString()
-      const inDelivery = ['in_transit', 'out_for_delivery', 'delivered'].includes(status)
-      if (status !== shipment.status) {
-        const { data: updated, error: updateError } = await supabase.from('order_shipments').update({
-          status, updated_at: now,
-          shipped_at: inDelivery ? shipment.shipped_at || now : shipment.shipped_at,
-          delivered_at: status === 'delivered' ? shipment.delivered_at || now : shipment.delivered_at,
-        }).eq('id', shipment.id).eq('status', shipment.status).select('id').maybeSingle()
-        if (updateError) throw updateError
-        if (!updated) return NextResponse.json({ success: true, description: tracking.statusDescription })
-      }
-      if (inDelivery) {
-        const { error: orderError } = await supabase.from('orders')
-          .update({ status: status === 'delivered' ? 'delivered' : 'shipped', updated_at: now })
-          .eq('id', params.orderId).in('status', status === 'delivered' ? ['processing', 'shipped'] : ['processing'])
-        if (orderError) throw orderError
-      }
-      return NextResponse.json({ success: true, description: tracking.statusDescription })
+      const result = await syncKolayGelsinShipment(createServiceRoleClient(), shipment)
+      return NextResponse.json({ success: true, description: result.description })
     }
 
     // Resmi MNG barkodunu, gönderiyi yeniden oluşturmadan tekrar dener

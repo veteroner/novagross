@@ -89,7 +89,7 @@ export function ReturnShipmentInfo({
               Barkod müşterinin İadelerim sayfasında yazdırılabilir.
             </p>
             <Button onClick={checkStatus} disabled={checking} variant="outline" size="sm">
-              {checking ? 'Sorgulanıyor...' : '🔍 MNG Durumunu Sorgula'}
+              {checking ? 'Sorgulanıyor...' : 'Kargo Durumunu Sorgula'}
             </Button>
             {statusInfo ? (
               <pre className="text-xs bg-gray-50 border rounded p-2 overflow-x-auto whitespace-pre-wrap">

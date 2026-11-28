@@ -47,6 +47,7 @@ export default async function CargoTrackingPage({ params }: PageProps) {
       ),
       carrier:shipping_carriers (
         name,
+        code,
         logo_url,
         tracking_url_template
       ),
@@ -152,6 +153,9 @@ export default async function CargoTrackingPage({ params }: PageProps) {
         </div>
         
         {(() => {
+          if (shipment.carrier?.code === 'kolaygelsin' && !shipment.shipped_at) {
+            return <p className="mt-4 text-sm text-muted-foreground">Kargo teslim alındığında takip bağlantısı açılır.</p>
+          }
           const safeHref = safeExternalUrl(shipment.tracking_url)
           return safeHref ? (
             <div className="mt-4 pt-4 border-t">

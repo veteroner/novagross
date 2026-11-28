@@ -139,8 +139,9 @@ export default async function MyReturnsPage({
                       <div className="mt-2 rounded border border-orange-200 bg-orange-50 p-3">
                         <p className="font-medium text-orange-800">📦 İade Kargo Bilgisi</p>
                         <p className="text-xs text-orange-700 mt-1">
-                          Ürünü aşağıdaki barkodla en yakın{' '}
-                          {(r.return_carrier_code || 'MNG').toUpperCase()} şubesine teslim edin.
+                          {r.return_carrier_code === 'kolaygelsin'
+                            ? 'Kolay Gelsin iade gönderisi için aşağıdaki barkodu kullanın.'
+                            : `Ürünü aşağıdaki barkodla en yakın ${(r.return_carrier_code || 'MNG').toUpperCase()} şubesine teslim edin.`}
                         </p>
                         <p className="text-sm mt-1">
                           Takip No:{' '}

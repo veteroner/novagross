@@ -148,7 +148,7 @@ export default async function MyReturnsPage({
                           <span className="font-mono">{r.return_tracking_number}</span>
                         </p>
                         <ReturnLabelButton
-                          trackingNumber={r.return_tracking_number}
+                          returnId={r.id}
                           barcodeData={r.return_barcode_data}
                           labelUrl={r.return_label_url}
                         />

@@ -62,6 +62,9 @@ jobs:
           DO $$ BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
           DO $$ BEGIN CREATE ROLE authenticated NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
           DO $$ BEGIN CREATE ROLE service_role NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+          -- Prod dump'ı ALTER DEFAULT PRIVILEGES FOR ROLE supabase_admin ... içeriyor;
+          -- rol yoksa restore hata verir. Yalnızca geçici DB'de, girişsiz iskelet rol.
+          DO $$ BEGIN CREATE ROLE supabase_admin NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
           CREATE SCHEMA IF NOT EXISTS auth;
           CREATE SCHEMA IF NOT EXISTS storage;
           -- public foreign key'leri auth.users'a referans veriyor — iskelet tablo
@@ -118,16 +121,43 @@ jobs:
           VDB: postgresql://postgres:verify@localhost:5432/verifydb
         run: |
           # Restore'un gerçekten çalıştığını kanıtla.
-          # Tüm dump'ı SQL'e çevir → psql -1 ile tek tx olarak yükle.
-          # FK violation'lar ALTER DATABASE ile zaten replica modda olduğu için
-          # bu connection'da da inherit edilir.
-          # pg_restore --exit-on-error olmadan: stub auth.users boş olduğu için
-          # public→auth FK violations beklenir; bu DR verify için kritik değil
-          # (gerçek restore'da auth.users dolu olur). Asıl test: yedek dosyası
-          # bozuk değil, şema + tablolar oluşturulabiliyor.
+          # session_replication_role=replica ALTER DATABASE ile bu connection'a
+          # da geçer (veri yüklenirken trigger'lar çalışmaz).
+          # --exit-on-error: ilk SQL hatasında durur, sıfır olmayan kodla çıkar.
+          # Hata yutulmaz: herhangi bir hata bu adımı, dolayısıyla verify,
+          # şifreleme ve artifact adımlarını durdurur.
+          # Gizlilik: pg_restore çıktısı müşteri verisi içerebilir; GitHub loguna
+          # hiçbir ham satır yazılmaz. Çıktı geçici dosyada kalır ve silinir;
+          # loga yalnızca çıkış kodu, hata sayısı ve sabit kategori sayıları gider.
+          LOG=$(mktemp)
+          set +e
           pg_restore out/*.dump --dbname="$VDB" --schema=public \
-            --no-owner --clean --if-exists --verbose 2>&1 \
-            | tail -20 || true
+            --no-owner --clean --if-exists --exit-on-error >"$LOG" 2>&1
+          RC=$?
+          set -e
+          ERRS=$(grep -c '^pg_restore: error:' "$LOG" || true)
+          echo "pg_restore exit=$RC, hata sayısı=$ERRS"
+          if [ "$RC" -ne 0 ] || [ "$ERRS" -ne 0 ]; then
+            # Her hata satırı ilk eşleşen sabit kategoriye sayılır; yalnızca
+            # kategori adları ve sayıları basılır.
+            awk '/^pg_restore: error:/ {
+                if      ($0 ~ /role ".*" does not exist/)               c="eksik_rol"
+                else if ($0 ~ /schema ".*" does not exist/)             c="eksik_sema"
+                else if ($0 ~ /(operator class|operator|type|function|extension) ".*" does not exist/) c="eksik_extension_veya_tip"
+                else if ($0 ~ /relation ".*" does not exist/)           c="eksik_tablo"
+                else if ($0 ~ /violates foreign key constraint/)        c="fk_ihlali"
+                else if ($0 ~ /violates (unique|check|not-null|exclusion) constraint/) c="kisit_ihlali"
+                else if ($0 ~ /already exists/)                         c="zaten_var"
+                else if ($0 ~ /permission denied|must be owner/)        c="yetki"
+                else if ($0 ~ /input file|archive|unexpected end|end of file|corrupt/) c="bozuk_dump"
+                else                                                    c="diger"
+                n[c]++ }
+              END { for (c in n) printf "restore hata kategorisi: %s=%d\n", c, n[c] }' "$LOG" | sort || true
+            rm -f "$LOG"
+            echo "::error::Restore başarısız — pg_restore exit $RC"
+            exit 1
+          fi
+          rm -f "$LOG"
           # Şema doğrulaması: public içinde minimum tablo sayısı yüklendi mi?
           TABLE_COUNT=$(psql "$VDB" -tAc "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE';")
           echo "📊 Public tablolar yüklendi: $TABLE_COUNT"

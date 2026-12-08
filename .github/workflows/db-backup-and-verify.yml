@@ -118,9 +118,21 @@ jobs:
           mkdir -p out
           # --no-privileges KOYMA: prod'daki REVOKE/GRANT'ları yedekle (anon'a
           # kapalı fonksiyonlar restore'da da kapalı kalsın).
+          # Gizlilik: pg_dump hata çıktısı bağlantı bilgisi (host, kullanıcı)
+          # içerebilir; loga yalnızca çıkış kodu ve hata satırı sayısı yazılır.
+          ERR=$(mktemp)
+          set +e
           pg_dump "$PGURL" --schema=public --no-owner \
-            --format=custom --file=out/novagross_$(date +%Y%m%d).dump
-          echo "✅ Yedek alındı: $(du -h out/*.dump | cut -f1)"
+            --format=custom --file=out/novagross_$(date +%Y%m%d).dump 2>"$ERR"
+          RC=$?
+          set -e
+          NERR=$(grep -c . "$ERR" || true)
+          rm -f "$ERR"
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::pg_dump başarısız — exit $RC, stderr satırı=$NERR"
+            exit 1
+          fi
+          echo "✅ Yedek alındı: $(du -h out/*.dump | cut -f1) (pg_dump stderr satırı=$NERR)"
 
       - name: Ephemeral DB'ye RESTORE et (restore-test)
         env:
@@ -138,7 +150,7 @@ jobs:
           LOG=$(mktemp)
           set +e
           pg_restore out/*.dump --dbname="$VDB" --schema=public \
-            --no-owner --clean --if-exists --exit-on-error >"$LOG" 2>&1
+            --no-owner --clean --if-exists --exit-on-error --verbose >"$LOG" 2>&1
           RC=$?
           set -e
           ERRS=$(grep -c '^pg_restore: error:' "$LOG" || true)
@@ -169,13 +181,40 @@ jobs:
                   exit
                 }
               }' "$LOG"
+            # Başarısız TOC girdisinin yalnızca nesne türü ve public nesne adı
+            # (sabit tür listesi + tanımlayıcı kalıbı). public dışı şema adı,
+            # sahip ve diğer metin basılmaz.
+            awk '
+              /^pg_restore: from TOC entry [0-9]+; [0-9]+ [0-9]+ / {
+                line = $0
+                sub(/^pg_restore: from TOC entry [0-9]+; [0-9]+ [0-9]+ /, "", line)
+                n = split("MATERIALIZED VIEW|FK CONSTRAINT|TABLE DATA|DEFAULT ACL|ROW SECURITY|VIEW|POLICY|CONSTRAINT|FUNCTION|TRIGGER|TABLE|DEFAULT|INDEX|RULE|SEQUENCE|ACL|COMMENT", t, "|")
+                for (i = 1; i <= n; i++) {
+                  if (index(line, t[i] " ") == 1) {
+                    rest = substr(line, length(t[i]) + 2)
+                    split(rest, w, " ")
+                    # TOC satırı: "<tür> <etiket> <sahip>"; --schema=public ile
+                    # yalnızca public girdileri restore edilir. Etiketin ilk sözcüğü
+                    # (nesne ya da bağlı tablo adı) basit tanımlayıcıysa basılır.
+                    w1 = w[1]; sub(/\(.*/, "", w1)   # fonksiyon imzası basılmaz
+                    nm = (w1 ~ /^[A-Za-z_][A-Za-z_0-9]*$/ && length(w1) <= 63) ? "public." w1 : "<ad gizlendi>"
+                    if (t[i] ~ /ACL$/) nm = "-"
+                    if (t[i] == "DEFAULT" && w1 == "DEFAULT") nm = "-"
+                    printf "restore başarısız TOC nesnesi: %s %s\n", t[i], nm
+                    exit
+                  }
+                }
+                print "restore başarısız TOC nesnesi: <tür gizlendi>"
+                exit
+              }' "$LOG"
             rm -f "$LOG"
             echo "::error::Restore başarısız — pg_restore exit $RC"
             exit 1
           fi
           rm -f "$LOG"
           # Şema doğrulaması: public içinde minimum tablo sayısı yüklendi mi?
-          TABLE_COUNT=$(psql "$VDB" -tAc "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE';")
+          TABLE_COUNT=$(psql -X "$VDB" -tAc "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE';" 2>/dev/null || true)
+          case "$TABLE_COUNT" in ''|*[!0-9]*) echo "::error::Tablo sayısı okunamadı"; exit 1;; esac
           echo "📊 Public tablolar yüklendi: $TABLE_COUNT"
           if [ "$TABLE_COUNT" -lt 20 ]; then
             echo "::error::Restore başarısız — beklenenden az tablo ($TABLE_COUNT < 20)"
@@ -189,9 +228,10 @@ jobs:
         run: |
           # verify.sql'in son sütunu 'durum' — herhangi ❌ varsa fail
           # -X: ~/.psqlrc okunmaz; ON_ERROR_STOP=1: SQL hatasında psql sıfır
-          # olmayan kodla çıkar. Çıkış kodu yakalanır, çıktı yine de basılır.
+          # olmayan kodla çıkar. Çıkış kodu yakalanır; yalnızca sonuç satırları
+          # basılır, psql hata metni (stderr) loga yazılmaz.
           set +e
-          OUT=$(psql -X -v ON_ERROR_STOP=1 "$VDB" -t -f scripts/dr/verify.sql 2>&1)
+          OUT=$(psql -X -v ON_ERROR_STOP=1 "$VDB" -t -f scripts/dr/verify.sql 2>/dev/null)
           RC=$?
           set -e
           echo "$OUT"

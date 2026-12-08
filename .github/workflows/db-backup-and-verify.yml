@@ -17,12 +17,141 @@ on:
         type: boolean
         required: false
         default: false
+      catalog_diagnose:
+        description: "Yalnızca tanı: yedek alma/restore yok; salt-okunur katalogdan okunio.public_products bağımlılık özetini (tür + adet) yaz"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
 
 jobs:
+  catalog-diagnose:
+    # Yalnızca elle catalog_diagnose=true ile. Yedek alınmaz, restore/artifact yok.
+    # Üretimde READ ONLY işlem + zaman aşımı; yalnızca sistem katalogları okunur
+    # (satır verisi, SQL/DDL tanımı, nesne adı yok). Loga yalnızca sabit
+    # sözcükler ve adetler yazılır; psql stderr (bağlantı/SQL hatası) yazılmaz.
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.catalog_diagnose }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Katalog tanısı (salt-okunur, yalnızca tür ve adet)
+        env:
+          PGURL: ${{ secrets.SUPABASE_DB_URL }}
+          PGCONNECT_TIMEOUT: '10'
+          PGAPPNAME: dr-catalog-diagnose
+        run: |
+          [ -z "$PGURL" ] && { echo "::error::SUPABASE_DB_URL secret eksik"; exit 1; }
+          set +e
+          OUT=$(psql -X -At -q -v ON_ERROR_STOP=1 "$PGURL" 2>/dev/null <<'SQL'
+          BEGIN TRANSACTION READ ONLY;
+          SET LOCAL statement_timeout = '20s';
+          SET LOCAL lock_timeout = '3s';
+          SET LOCAL idle_in_transaction_session_timeout = '60s';
+          WITH RECURSIVE
+          target AS (SELECT to_regclass('okunio.public_products') AS oid),
+          pubview AS (SELECT to_regclass('public.okunio_public_products') AS oid),
+          edges AS (
+            -- görünüm/mat. görünüm kural (pg_rewrite) başvuruları
+            SELECT 'pg_class'::regclass AS sc, r.ev_class AS so, d.refclassid AS dc, d.refobjid AS dobj
+            FROM pg_rewrite r JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
+            WHERE d.refobjid <> r.ev_class
+              AND d.refclassid IN ('pg_class'::regclass, 'pg_proc'::regclass, 'pg_type'::regclass)
+            UNION
+            -- yabancı anahtarlar
+            SELECT 'pg_class'::regclass, con.conrelid, 'pg_class'::regclass, con.confrelid
+            FROM pg_constraint con WHERE con.contype = 'f'
+            UNION
+            -- kolon tipleri
+            SELECT 'pg_class'::regclass, a.attrelid, 'pg_type'::regclass, a.atttypid
+            FROM pg_attribute a WHERE a.attnum > 0 AND NOT a.attisdropped
+            UNION
+            -- kolon varsayılanları (sekans, fonksiyon, tip)
+            SELECT 'pg_class'::regclass, ad.adrelid, d.refclassid, d.refobjid
+            FROM pg_attrdef ad JOIN pg_depend d ON d.classid = 'pg_attrdef'::regclass AND d.objid = ad.oid
+            WHERE d.refclassid IN ('pg_class'::regclass, 'pg_proc'::regclass, 'pg_type'::regclass)
+              AND d.refobjid <> ad.adrelid
+          ),
+          reach(cls, obj) AS (
+            SELECT 'pg_class'::regclass, oid FROM target WHERE oid IS NOT NULL
+            UNION
+            SELECT e.dc, e.dobj FROM reach r JOIN edges e ON e.sc = r.cls AND e.so = r.obj
+            WHERE r.cls = 'pg_class'::regclass
+          ),
+          objs AS (
+            SELECT r.cls, r.obj,
+              CASE r.cls
+                WHEN 'pg_class'::regclass THEN (SELECT relnamespace FROM pg_class WHERE oid = r.obj)
+                WHEN 'pg_proc'::regclass  THEN (SELECT pronamespace FROM pg_proc  WHERE oid = r.obj)
+                WHEN 'pg_type'::regclass  THEN (SELECT typnamespace FROM pg_type  WHERE oid = r.obj)
+              END AS nsp,
+              CASE r.cls
+                WHEN 'pg_class'::regclass THEN (SELECT CASE relkind WHEN 'r' THEN 'tablo' WHEN 'p' THEN 'bolumlu_tablo'
+                       WHEN 'v' THEN 'gorunum' WHEN 'm' THEN 'mat_gorunum' WHEN 'S' THEN 'sekans'
+                       WHEN 'f' THEN 'yabanci_tablo' ELSE 'diger_iliski' END FROM pg_class WHERE oid = r.obj)
+                WHEN 'pg_proc'::regclass  THEN 'fonksiyon'
+                WHEN 'pg_type'::regclass  THEN (SELECT CASE typtype WHEN 'e' THEN 'enum_tip' WHEN 'd' THEN 'domain_tip'
+                       WHEN 'c' THEN 'bilesik_tip' WHEN 'r' THEN 'aralik_tip' ELSE 'diger_tip' END FROM pg_type WHERE oid = r.obj)
+              END AS kind,
+              EXISTS (SELECT 1 FROM pg_depend x WHERE x.classid = r.cls AND x.objid = r.obj AND x.deptype = 'e') AS ext
+            FROM reach r
+            WHERE NOT (r.cls = 'pg_class'::regclass AND r.obj = (SELECT oid FROM target))
+          ),
+          cat AS (
+            SELECT o.*,
+              CASE n.nspname WHEN 'public' THEN 'public' WHEN 'okunio' THEN 'okunio' WHEN 'auth' THEN 'auth'
+                WHEN 'extensions' THEN 'extensions' WHEN 'storage' THEN 'storage' ELSE 'diger' END AS sch
+            FROM objs o JOIN pg_namespace n ON n.oid = o.nsp
+            WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+          ),
+          tbls AS (SELECT obj FROM cat WHERE cls = 'pg_class'::regclass AND kind IN ('tablo', 'bolumlu_tablo')
+                   UNION SELECT oid FROM target),
+          schcat(oid, sch) AS (
+            SELECT c.oid, CASE n.nspname WHEN 'public' THEN 'public' WHEN 'okunio' THEN 'okunio' WHEN 'auth' THEN 'auth'
+                WHEN 'extensions' THEN 'extensions' WHEN 'storage' THEN 'storage' ELSE 'diger' END
+            FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+          )
+          SELECT line FROM (
+            SELECT 1 AS o, 'hedef_tur=' || COALESCE((SELECT CASE relkind WHEN 'r' THEN 'tablo' WHEN 'p' THEN 'bolumlu_tablo'
+                WHEN 'v' THEN 'gorunum' WHEN 'm' THEN 'mat_gorunum' WHEN 'f' THEN 'yabanci_tablo' ELSE 'diger_iliski' END
+                FROM pg_class c JOIN target t ON c.oid = t.oid), 'yok') AS line
+            UNION ALL
+            SELECT 2, 'public_gorunum_kural_bagimliligi=' || COALESCE((
+                SELECT string_agg(DISTINCT d.deptype::text, ',')
+                FROM pg_rewrite r JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
+                WHERE r.ev_class = (SELECT oid FROM pubview) AND d.refclassid = 'pg_class'::regclass
+                  AND d.refobjid = (SELECT oid FROM target)), 'yok')
+            UNION ALL
+            SELECT 3, 'bagimlilik sema=' || sch || ' tur=' || kind || CASE WHEN ext THEN '_uzanti' ELSE '' END
+                      || ' adet=' || count(*)
+            FROM cat GROUP BY sch, kind, ext
+            UNION ALL
+            SELECT 4, 'fk kaynak=' || s1.sch || ' hedef=' || s2.sch || ' adet=' || count(*)
+            FROM pg_constraint con
+            JOIN tbls ON tbls.obj = con.conrelid
+            JOIN schcat s1 ON s1.oid = con.conrelid
+            JOIN schcat s2 ON s2.oid = con.confrelid
+            WHERE con.contype = 'f'
+            GROUP BY s1.sch, s2.sch
+          ) x ORDER BY o, line;
+          COMMIT;
+          SQL
+          )
+          RC=$?
+          set -e
+          echo "katalog tanı psql exit=$RC"
+          # Yalnızca beklenen sabit biçimdeki satırlar basılır; diğerleri sayılır.
+          printf '%s\n' "$OUT" | awk '
+            /^(hedef_tur|public_gorunum_kural_bagimliligi)=[a-z_,]+$/ ||
+            /^bagimlilik sema=[a-z_]+ tur=[a-z_]+ adet=[0-9]+$/ ||
+            /^fk kaynak=[a-z_]+ hedef=[a-z_]+ adet=[0-9]+$/ { print "katalog: " $0; next }
+            NF { f++ }
+            END { if (f) print "katalog: filtrelenen_satir=" f }'
+          [ "$RC" -eq 0 ] || exit 1
+
   backup-and-verify:
+    # catalog_diagnose=true çalıştırmasında yedek/restore yapılmaz.
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.catalog_diagnose) }}
     runs-on: ubuntu-latest
     services:
       # Restore hedefi: vanilla postgres (postgres superuser public'e tam yetkili)

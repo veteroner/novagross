@@ -29,9 +29,26 @@ SELECT 'approve_return_request anon EXECUTE' AS kontrol,
   CASE WHEN NOT has_function_privilege('anon','public.approve_return_request(uuid,uuid,text)','EXECUTE') THEN '✅' ELSE '❌' END AS durum;
 
 -- 5. SECURITY DEFINER view leak'leri kapalı mı (security_invoker)?
+-- Yalnızca public.popular_products görünümüne bakılır (başka şemadaki aynı adlı
+-- görünüm sayılmaz). Seçenek adı pg_options_to_table ile tam eşleştirilir ve
+-- değer PostgreSQL boolean kurallarıyla değerlendirilir (on/true/yes/1 = true).
+-- Görünüm yoksa, seçenek yoksa veya false ise sonuç false → ❌.
+WITH si AS (
+  SELECT COALESCE((
+    SELECT o.option_value::boolean
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    CROSS JOIN LATERAL pg_options_to_table(c.reloptions) o
+    WHERE n.nspname = 'public'
+      AND c.relname = 'popular_products'
+      AND c.relkind = 'v'
+      AND o.option_name = 'security_invoker'
+  ), false) AS ok
+)
 SELECT 'popular_products security_invoker' AS kontrol,
-  COALESCE((SELECT (reloptions::text LIKE '%security_invoker=on%') FROM pg_class WHERE relname='popular_products'), false)::text AS deger,
-  CASE WHEN COALESCE((SELECT (reloptions::text LIKE '%security_invoker=on%') FROM pg_class WHERE relname='popular_products'), false) THEN '✅' ELSE '❌' END AS durum;
+  si.ok::text AS deger,
+  CASE WHEN si.ok THEN '✅' ELSE '❌' END AS durum
+FROM si;
 
 -- 6. active_sessions anon'a kapalı mı?
 SELECT 'active_sessions anon erisimi' AS kontrol,

@@ -142,8 +142,17 @@ jobs:
           VDB: postgresql://postgres:verify@localhost:5432/verifydb
         run: |
           # verify.sql'in son sütunu 'durum' — herhangi ❌ varsa fail
-          OUT=$(psql "$VDB" -f scripts/dr/verify.sql -t 2>&1) || true
+          # -X: ~/.psqlrc okunmaz; ON_ERROR_STOP=1: SQL hatasında psql sıfır
+          # olmayan kodla çıkar. Çıkış kodu yakalanır, çıktı yine de basılır.
+          set +e
+          OUT=$(psql -X -v ON_ERROR_STOP=1 "$VDB" -t -f scripts/dr/verify.sql 2>&1)
+          RC=$?
+          set -e
           echo "$OUT"
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::verify.sql çalıştırılamadı (psql exit $RC) — SQL hatası"
+            exit 1
+          fi
           if echo "$OUT" | grep -q '❌'; then
             echo "::error::Restore sonrası güvenlik objesi eksik/bozuk — verify.sql FAIL"
             exit 1

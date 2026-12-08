@@ -10,7 +10,13 @@ name: DB Backup + Restore Verify (DR)
 on:
   schedule:
     - cron: '0 2 * * *'   # her gün 02:00 UTC
-  workflow_dispatch: {}    # elle de tetiklenebilir
+  workflow_dispatch:
+    inputs:
+      restore_only:
+        description: "Restore et ve doğrula; GitHub'a yedek dosyası yükleme"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -153,6 +159,16 @@ jobs:
                 else                                                    c="diger"
                 n[c]++ }
               END { for (c in n) printf "restore hata kategorisi: %s=%d\n", c, n[c] }' "$LOG" | sort || true
+            # Yalnızca PostgreSQL'in "relation ... does not exist" mesajındaki
+            # basit SQL nesne adı. Diğer metin, sorgu ve satır verisi yayımlanmaz.
+            awk '
+              /^pg_restore: error: could not execute query: ERROR:[[:space:]]+relation "[A-Za-z_][A-Za-z_0-9]*(\.[A-Za-z_][A-Za-z_0-9]*)?" does not exist[[:space:]]*$/ {
+                split($0, part, "\"")
+                if (length(part[2]) <= 127) {
+                  printf "restore eksik nesne: %s\n", part[2]
+                  exit
+                }
+              }' "$LOG"
             rm -f "$LOG"
             echo "::error::Restore başarısız — pg_restore exit $RC"
             exit 1
@@ -190,7 +206,7 @@ jobs:
           echo "✅ Tüm güvenlik kontrolleri geçti (RLS, trigger, kolon-grant)"
 
       - name: Yedeği şifrele (GPG simetrik)
-        if: success()
+        if: ${{ success() && (github.event_name != 'workflow_dispatch' || !inputs.restore_only) }}
         env:
           PASS: ${{ secrets.BACKUP_PASSPHRASE }}
         run: |
@@ -199,7 +215,7 @@ jobs:
           rm -f out/*.dump   # şifresiz olanı sil — sadece .gpg kalsın
 
       - name: Şifreli yedeği sakla (90 gün)
-        if: success()
+        if: ${{ success() && (github.event_name != 'workflow_dispatch' || !inputs.restore_only) }}
         uses: actions/upload-artifact@v4
         with:
           name: novagross-db-backup-${{ github.run_id }}

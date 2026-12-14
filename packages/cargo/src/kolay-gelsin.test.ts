@@ -156,3 +156,35 @@ test('Kolay Gelsin takip: iş emri numarası farklıysa referansla bulunur, ger�
   await assert.rejects(new KolayGelsinClient().trackShipment('262399881584'), /eşleşmedi/)
   assert.equal(queries.length, 2)
 })
+
+test('Kolay Gelsin takip: IsSuccessful=false ile dönen geçerli gönderi kaydı kabul edilir', async (t) => {
+  const saved = { ...process.env }
+  Object.assign(process.env, {
+    KOLAY_GELSIN_API_URL: 'https://apiintg.kolaygelsin.com',
+    KOLAY_GELSIN_API_USERNAME: 'test',
+    KOLAY_GELSIN_API_PASSWORD: 'test',
+  })
+  t.after(() => {
+    for (const name of ['KOLAY_GELSIN_API_URL', 'KOLAY_GELSIN_API_USERNAME', 'KOLAY_GELSIN_API_PASSWORD']) {
+      if (saved[name] === undefined) delete process.env[name]
+      else process.env[name] = saved[name]
+    }
+  })
+  let mode: 'record' | 'error' = 'record'
+  t.mock.method(globalThis, 'fetch', async (input: URL) => {
+    if (input.pathname.endsWith('LoginAES')) return Response.json({ result: 'test-token-long-enough' })
+    if (mode === 'error') {
+      return Response.json({ IsSuccessful: false, exceptionMessage: 'Kayıt bulunamadı', result: null })
+    }
+    return Response.json({
+      IsSuccessful: false,
+      exceptionMessage: '',
+      result: { TrackingNo: 269866551070, ReferenceNo: 'IADE-abc', State: 111, StateText: 'Teslim Edildi', UpdateDate: '09/12/2026 13:18:18' },
+    })
+  })
+  const tracking = await new KolayGelsinClient().trackShipment('262399881584', 'IADE-abc')
+  assert.equal(tracking.status, 'delivered')
+  assert.equal(tracking.trackingNumber, '269866551070')
+  mode = 'error'
+  await assert.rejects(new KolayGelsinClient().trackShipment('262399881584', 'IADE-abc'), /kabul etmedi/)
+})

@@ -374,7 +374,7 @@ export class KolayGelsinClient {
 
   async getBarcode(trackingNumber: string, referenceNo?: string) {
     if (!referenceNo) {
-      const tracking = await this.cargo(`TRACKDELIVERY?${new URLSearchParams({ trackingNumber })}`)
+      const tracking = await this.cargo(`TRACKDELIVERY?${new URLSearchParams({ trackingNo: trackingNumber })}`)
       referenceNo = str(field(tracking, 'referenceNo'))
     }
     if (!referenceNo) throw new Error('Kolay Gelsin gönderi referansı bulunamadı.')
@@ -388,20 +388,27 @@ export class KolayGelsinClient {
 
   async trackShipment(trackingNumber: string, referenceNo?: string): Promise<UnifiedTrackingResponse> {
     // İş emri oluşturulurken dönen numara, kargo şubeye verilince Kolay Gelsin'in
-    // atadığı takip numarasından farklı olabiliyor. Bu yüzden gönderi, kayıtlı numara
-    // ya da bizim referansımız (NG-…, IADE-…) eşleşirse kabul edilir ve gerçek
-    // takip numarası döndürülür.
+    // atadığı takip numarasından farklı olabiliyor. Bu yüzden önce bizim referansımızla
+    // (NG-…, IADE-…) sorgulanır; gönderi kayıtlı numara ya da referans eşleşirse kabul
+    // edilir ve gerçek takip numarası döndürülür. Parametre adı API'de `trackingNo`.
     const matches = (row: JsonObject) =>
       str(field(row, 'trackingNo') ?? field(row, 'trackingNumber')) === trackingNumber ||
       (Boolean(referenceNo) && str(field(row, 'referenceNo')) === referenceNo)
     let result: JsonObject | undefined
-    try {
-      result = await this.cargo(`TRACKDELIVERY?${new URLSearchParams({ trackingNumber })}`)
-    } catch (error) {
-      if (!referenceNo || !(error instanceof CargoRejected) || error.step !== 'takip') throw error
+    let firstError: unknown
+    if (referenceNo) {
+      try {
+        result = await this.cargo(`TRACKDELIVERY?${new URLSearchParams({ referenceNo })}`)
+      } catch (error) {
+        firstError = error
+      }
     }
-    if ((!result || !matches(result)) && referenceNo) {
-      result = await this.cargo(`TRACKDELIVERY?${new URLSearchParams({ referenceNo })}`)
+    if (!result || !matches(result)) {
+      try {
+        result = await this.cargo(`TRACKDELIVERY?${new URLSearchParams({ trackingNo: trackingNumber })}`)
+      } catch (error) {
+        throw firstError ?? error
+      }
     }
     if (!result || !matches(result)) {
       throw new Error('Kolay Gelsin takip numarası bu siparişle eşleşmedi.')

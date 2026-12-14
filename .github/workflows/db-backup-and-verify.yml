@@ -10,13 +10,148 @@ name: DB Backup + Restore Verify (DR)
 on:
   schedule:
     - cron: '0 2 * * *'   # her gün 02:00 UTC
-  workflow_dispatch: {}    # elle de tetiklenebilir
+  workflow_dispatch:
+    inputs:
+      restore_only:
+        description: "Restore et ve doğrula; GitHub'a yedek dosyası yükleme"
+        type: boolean
+        required: false
+        default: false
+      catalog_diagnose:
+        description: "Yalnızca tanı: yedek alma/restore yok; salt-okunur katalogdan okunio.public_products bağımlılık özetini (tür + adet) yaz"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
 
 jobs:
+  catalog-diagnose:
+    # Yalnızca elle catalog_diagnose=true ile. Yedek alınmaz, restore/artifact yok.
+    # Üretimde READ ONLY işlem + zaman aşımı; yalnızca sistem katalogları okunur
+    # (satır verisi, SQL/DDL tanımı, nesne adı yok). Loga yalnızca sabit
+    # sözcükler ve adetler yazılır; psql stderr (bağlantı/SQL hatası) yazılmaz.
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.catalog_diagnose }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Katalog tanısı (salt-okunur, yalnızca tür ve adet)
+        env:
+          PGURL: ${{ secrets.SUPABASE_DB_URL }}
+          PGCONNECT_TIMEOUT: '10'
+          PGAPPNAME: dr-catalog-diagnose
+        run: |
+          [ -z "$PGURL" ] && { echo "::error::SUPABASE_DB_URL secret eksik"; exit 1; }
+          set +e
+          OUT=$(psql -X -At -q -v ON_ERROR_STOP=1 "$PGURL" 2>/dev/null <<'SQL'
+          BEGIN TRANSACTION READ ONLY;
+          SET LOCAL statement_timeout = '20s';
+          SET LOCAL lock_timeout = '3s';
+          SET LOCAL idle_in_transaction_session_timeout = '60s';
+          WITH RECURSIVE
+          target AS (SELECT to_regclass('okunio.public_products') AS oid),
+          pubview AS (SELECT to_regclass('public.okunio_public_products') AS oid),
+          edges AS (
+            -- görünüm/mat. görünüm kural (pg_rewrite) başvuruları
+            SELECT 'pg_class'::regclass AS sc, r.ev_class AS so, d.refclassid AS dc, d.refobjid AS dobj
+            FROM pg_rewrite r JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
+            WHERE d.refobjid <> r.ev_class
+              AND d.refclassid IN ('pg_class'::regclass, 'pg_proc'::regclass, 'pg_type'::regclass)
+            UNION
+            -- yabancı anahtarlar
+            SELECT 'pg_class'::regclass, con.conrelid, 'pg_class'::regclass, con.confrelid
+            FROM pg_constraint con WHERE con.contype = 'f'
+            UNION
+            -- kolon tipleri
+            SELECT 'pg_class'::regclass, a.attrelid, 'pg_type'::regclass, a.atttypid
+            FROM pg_attribute a WHERE a.attnum > 0 AND NOT a.attisdropped
+            UNION
+            -- kolon varsayılanları (sekans, fonksiyon, tip)
+            SELECT 'pg_class'::regclass, ad.adrelid, d.refclassid, d.refobjid
+            FROM pg_attrdef ad JOIN pg_depend d ON d.classid = 'pg_attrdef'::regclass AND d.objid = ad.oid
+            WHERE d.refclassid IN ('pg_class'::regclass, 'pg_proc'::regclass, 'pg_type'::regclass)
+              AND d.refobjid <> ad.adrelid
+          ),
+          reach(cls, obj) AS (
+            SELECT 'pg_class'::regclass, oid FROM target WHERE oid IS NOT NULL
+            UNION
+            SELECT e.dc, e.dobj FROM reach r JOIN edges e ON e.sc = r.cls AND e.so = r.obj
+            WHERE r.cls = 'pg_class'::regclass
+          ),
+          objs AS (
+            SELECT r.cls, r.obj,
+              CASE r.cls
+                WHEN 'pg_class'::regclass THEN (SELECT relnamespace FROM pg_class WHERE oid = r.obj)
+                WHEN 'pg_proc'::regclass  THEN (SELECT pronamespace FROM pg_proc  WHERE oid = r.obj)
+                WHEN 'pg_type'::regclass  THEN (SELECT typnamespace FROM pg_type  WHERE oid = r.obj)
+              END AS nsp,
+              CASE r.cls
+                WHEN 'pg_class'::regclass THEN (SELECT CASE relkind WHEN 'r' THEN 'tablo' WHEN 'p' THEN 'bolumlu_tablo'
+                       WHEN 'v' THEN 'gorunum' WHEN 'm' THEN 'mat_gorunum' WHEN 'S' THEN 'sekans'
+                       WHEN 'f' THEN 'yabanci_tablo' ELSE 'diger_iliski' END FROM pg_class WHERE oid = r.obj)
+                WHEN 'pg_proc'::regclass  THEN 'fonksiyon'
+                WHEN 'pg_type'::regclass  THEN (SELECT CASE typtype WHEN 'e' THEN 'enum_tip' WHEN 'd' THEN 'domain_tip'
+                       WHEN 'c' THEN 'bilesik_tip' WHEN 'r' THEN 'aralik_tip' ELSE 'diger_tip' END FROM pg_type WHERE oid = r.obj)
+              END AS kind,
+              EXISTS (SELECT 1 FROM pg_depend x WHERE x.classid = r.cls AND x.objid = r.obj AND x.deptype = 'e') AS ext
+            FROM reach r
+            WHERE NOT (r.cls = 'pg_class'::regclass AND r.obj = (SELECT oid FROM target))
+          ),
+          cat AS (
+            SELECT o.*,
+              CASE n.nspname WHEN 'public' THEN 'public' WHEN 'okunio' THEN 'okunio' WHEN 'auth' THEN 'auth'
+                WHEN 'extensions' THEN 'extensions' WHEN 'storage' THEN 'storage' ELSE 'diger' END AS sch
+            FROM objs o JOIN pg_namespace n ON n.oid = o.nsp
+            WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+          ),
+          tbls AS (SELECT obj FROM cat WHERE cls = 'pg_class'::regclass AND kind IN ('tablo', 'bolumlu_tablo')
+                   UNION SELECT oid FROM target),
+          schcat(oid, sch) AS (
+            SELECT c.oid, CASE n.nspname WHEN 'public' THEN 'public' WHEN 'okunio' THEN 'okunio' WHEN 'auth' THEN 'auth'
+                WHEN 'extensions' THEN 'extensions' WHEN 'storage' THEN 'storage' ELSE 'diger' END
+            FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+          )
+          SELECT line FROM (
+            SELECT 1 AS o, 'hedef_tur=' || COALESCE((SELECT CASE relkind WHEN 'r' THEN 'tablo' WHEN 'p' THEN 'bolumlu_tablo'
+                WHEN 'v' THEN 'gorunum' WHEN 'm' THEN 'mat_gorunum' WHEN 'f' THEN 'yabanci_tablo' ELSE 'diger_iliski' END
+                FROM pg_class c JOIN target t ON c.oid = t.oid), 'yok') AS line
+            UNION ALL
+            SELECT 2, 'public_gorunum_kural_bagimliligi=' || COALESCE((
+                SELECT string_agg(DISTINCT d.deptype::text, ',')
+                FROM pg_rewrite r JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
+                WHERE r.ev_class = (SELECT oid FROM pubview) AND d.refclassid = 'pg_class'::regclass
+                  AND d.refobjid = (SELECT oid FROM target)), 'yok')
+            UNION ALL
+            SELECT 3, 'bagimlilik sema=' || sch || ' tur=' || kind || CASE WHEN ext THEN '_uzanti' ELSE '' END
+                      || ' adet=' || count(*)
+            FROM cat GROUP BY sch, kind, ext
+            UNION ALL
+            SELECT 4, 'fk kaynak=' || s1.sch || ' hedef=' || s2.sch || ' adet=' || count(*)
+            FROM pg_constraint con
+            JOIN tbls ON tbls.obj = con.conrelid
+            JOIN schcat s1 ON s1.oid = con.conrelid
+            JOIN schcat s2 ON s2.oid = con.confrelid
+            WHERE con.contype = 'f'
+            GROUP BY s1.sch, s2.sch
+          ) x ORDER BY o, line;
+          COMMIT;
+          SQL
+          )
+          RC=$?
+          set -e
+          echo "katalog tanı psql exit=$RC"
+          # Yalnızca beklenen sabit biçimdeki satırlar basılır; diğerleri sayılır.
+          printf '%s\n' "$OUT" | awk '
+            /^(hedef_tur|public_gorunum_kural_bagimliligi)=[a-z_,]+$/ ||
+            /^bagimlilik sema=[a-z_]+ tur=[a-z_]+ adet=[0-9]+$/ ||
+            /^fk kaynak=[a-z_]+ hedef=[a-z_]+ adet=[0-9]+$/ { print "katalog: " $0; next }
+            NF { f++ }
+            END { if (f) print "katalog: filtrelenen_satir=" f }'
+          [ "$RC" -eq 0 ] || exit 1
+
   backup-and-verify:
+    # catalog_diagnose=true çalıştırmasında yedek/restore yapılmaz.
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.catalog_diagnose) }}
     runs-on: ubuntu-latest
     services:
       # Restore hedefi: vanilla postgres (postgres superuser public'e tam yetkili)
@@ -62,6 +197,9 @@ jobs:
           DO $$ BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
           DO $$ BEGIN CREATE ROLE authenticated NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
           DO $$ BEGIN CREATE ROLE service_role NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+          -- Prod dump'ı ALTER DEFAULT PRIVILEGES FOR ROLE supabase_admin ... içeriyor;
+          -- rol yoksa restore hata verir. Yalnızca geçici DB'de, girişsiz iskelet rol.
+          DO $$ BEGIN CREATE ROLE supabase_admin NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
           CREATE SCHEMA IF NOT EXISTS auth;
           CREATE SCHEMA IF NOT EXISTS storage;
           -- public foreign key'leri auth.users'a referans veriyor — iskelet tablo
@@ -109,27 +247,103 @@ jobs:
           mkdir -p out
           # --no-privileges KOYMA: prod'daki REVOKE/GRANT'ları yedekle (anon'a
           # kapalı fonksiyonlar restore'da da kapalı kalsın).
+          # Gizlilik: pg_dump hata çıktısı bağlantı bilgisi (host, kullanıcı)
+          # içerebilir; loga yalnızca çıkış kodu ve hata satırı sayısı yazılır.
+          ERR=$(mktemp)
+          set +e
           pg_dump "$PGURL" --schema=public --no-owner \
-            --format=custom --file=out/novagross_$(date +%Y%m%d).dump
-          echo "✅ Yedek alındı: $(du -h out/*.dump | cut -f1)"
+            --format=custom --file=out/novagross_$(date +%Y%m%d).dump 2>"$ERR"
+          RC=$?
+          set -e
+          NERR=$(grep -c . "$ERR" || true)
+          rm -f "$ERR"
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::pg_dump başarısız — exit $RC, stderr satırı=$NERR"
+            exit 1
+          fi
+          echo "✅ Yedek alındı: $(du -h out/*.dump | cut -f1) (pg_dump stderr satırı=$NERR)"
 
       - name: Ephemeral DB'ye RESTORE et (restore-test)
         env:
           VDB: postgresql://postgres:verify@localhost:5432/verifydb
         run: |
           # Restore'un gerçekten çalıştığını kanıtla.
-          # Tüm dump'ı SQL'e çevir → psql -1 ile tek tx olarak yükle.
-          # FK violation'lar ALTER DATABASE ile zaten replica modda olduğu için
-          # bu connection'da da inherit edilir.
-          # pg_restore --exit-on-error olmadan: stub auth.users boş olduğu için
-          # public→auth FK violations beklenir; bu DR verify için kritik değil
-          # (gerçek restore'da auth.users dolu olur). Asıl test: yedek dosyası
-          # bozuk değil, şema + tablolar oluşturulabiliyor.
+          # session_replication_role=replica ALTER DATABASE ile bu connection'a
+          # da geçer (veri yüklenirken trigger'lar çalışmaz).
+          # --exit-on-error: ilk SQL hatasında durur, sıfır olmayan kodla çıkar.
+          # Hata yutulmaz: herhangi bir hata bu adımı, dolayısıyla verify,
+          # şifreleme ve artifact adımlarını durdurur.
+          # Gizlilik: pg_restore çıktısı müşteri verisi içerebilir; GitHub loguna
+          # hiçbir ham satır yazılmaz. Çıktı geçici dosyada kalır ve silinir;
+          # loga yalnızca çıkış kodu, hata sayısı ve sabit kategori sayıları gider.
+          LOG=$(mktemp)
+          set +e
           pg_restore out/*.dump --dbname="$VDB" --schema=public \
-            --no-owner --clean --if-exists --verbose 2>&1 \
-            | tail -20 || true
+            --no-owner --clean --if-exists --exit-on-error --verbose >"$LOG" 2>&1
+          RC=$?
+          set -e
+          ERRS=$(grep -c '^pg_restore: error:' "$LOG" || true)
+          echo "pg_restore exit=$RC, hata sayısı=$ERRS"
+          if [ "$RC" -ne 0 ] || [ "$ERRS" -ne 0 ]; then
+            # Her hata satırı ilk eşleşen sabit kategoriye sayılır; yalnızca
+            # kategori adları ve sayıları basılır.
+            awk '/^pg_restore: error:/ {
+                if      ($0 ~ /role ".*" does not exist/)               c="eksik_rol"
+                else if ($0 ~ /schema ".*" does not exist/)             c="eksik_sema"
+                else if ($0 ~ /(operator class|operator|type|function|extension) ".*" does not exist/) c="eksik_extension_veya_tip"
+                else if ($0 ~ /relation ".*" does not exist/)           c="eksik_tablo"
+                else if ($0 ~ /violates foreign key constraint/)        c="fk_ihlali"
+                else if ($0 ~ /violates (unique|check|not-null|exclusion) constraint/) c="kisit_ihlali"
+                else if ($0 ~ /already exists/)                         c="zaten_var"
+                else if ($0 ~ /permission denied|must be owner/)        c="yetki"
+                else if ($0 ~ /input file|archive|unexpected end|end of file|corrupt/) c="bozuk_dump"
+                else                                                    c="diger"
+                n[c]++ }
+              END { for (c in n) printf "restore hata kategorisi: %s=%d\n", c, n[c] }' "$LOG" | sort || true
+            # Yalnızca PostgreSQL'in "relation ... does not exist" mesajındaki
+            # basit SQL nesne adı. Diğer metin, sorgu ve satır verisi yayımlanmaz.
+            awk '
+              /^pg_restore: error: could not execute query: ERROR:[[:space:]]+relation "[A-Za-z_][A-Za-z_0-9]*(\.[A-Za-z_][A-Za-z_0-9]*)?" does not exist[[:space:]]*$/ {
+                split($0, part, "\"")
+                if (length(part[2]) <= 127) {
+                  printf "restore eksik nesne: %s\n", part[2]
+                  exit
+                }
+              }' "$LOG"
+            # Başarısız TOC girdisinin yalnızca nesne türü ve public nesne adı
+            # (sabit tür listesi + tanımlayıcı kalıbı). public dışı şema adı,
+            # sahip ve diğer metin basılmaz.
+            awk '
+              /^pg_restore: from TOC entry [0-9]+; [0-9]+ [0-9]+ / {
+                line = $0
+                sub(/^pg_restore: from TOC entry [0-9]+; [0-9]+ [0-9]+ /, "", line)
+                n = split("MATERIALIZED VIEW|FK CONSTRAINT|TABLE DATA|DEFAULT ACL|ROW SECURITY|VIEW|POLICY|CONSTRAINT|FUNCTION|TRIGGER|TABLE|DEFAULT|INDEX|RULE|SEQUENCE|ACL|COMMENT", t, "|")
+                for (i = 1; i <= n; i++) {
+                  if (index(line, t[i] " ") == 1) {
+                    rest = substr(line, length(t[i]) + 2)
+                    split(rest, w, " ")
+                    # TOC satırı: "<tür> <etiket> <sahip>"; --schema=public ile
+                    # yalnızca public girdileri restore edilir. Etiketin ilk sözcüğü
+                    # (nesne ya da bağlı tablo adı) basit tanımlayıcıysa basılır.
+                    w1 = w[1]; sub(/\(.*/, "", w1)   # fonksiyon imzası basılmaz
+                    nm = (w1 ~ /^[A-Za-z_][A-Za-z_0-9]*$/ && length(w1) <= 63) ? "public." w1 : "<ad gizlendi>"
+                    if (t[i] ~ /ACL$/) nm = "-"
+                    if (t[i] == "DEFAULT" && w1 == "DEFAULT") nm = "-"
+                    printf "restore başarısız TOC nesnesi: %s %s\n", t[i], nm
+                    exit
+                  }
+                }
+                print "restore başarısız TOC nesnesi: <tür gizlendi>"
+                exit
+              }' "$LOG"
+            rm -f "$LOG"
+            echo "::error::Restore başarısız — pg_restore exit $RC"
+            exit 1
+          fi
+          rm -f "$LOG"
           # Şema doğrulaması: public içinde minimum tablo sayısı yüklendi mi?
-          TABLE_COUNT=$(psql "$VDB" -tAc "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE';")
+          TABLE_COUNT=$(psql -X "$VDB" -tAc "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE';" 2>/dev/null || true)
+          case "$TABLE_COUNT" in ''|*[!0-9]*) echo "::error::Tablo sayısı okunamadı"; exit 1;; esac
           echo "📊 Public tablolar yüklendi: $TABLE_COUNT"
           if [ "$TABLE_COUNT" -lt 20 ]; then
             echo "::error::Restore başarısız — beklenenden az tablo ($TABLE_COUNT < 20)"
@@ -142,8 +356,18 @@ jobs:
           VDB: postgresql://postgres:verify@localhost:5432/verifydb
         run: |
           # verify.sql'in son sütunu 'durum' — herhangi ❌ varsa fail
-          OUT=$(psql "$VDB" -f scripts/dr/verify.sql -t 2>&1) || true
+          # -X: ~/.psqlrc okunmaz; ON_ERROR_STOP=1: SQL hatasında psql sıfır
+          # olmayan kodla çıkar. Çıkış kodu yakalanır; yalnızca sonuç satırları
+          # basılır, psql hata metni (stderr) loga yazılmaz.
+          set +e
+          OUT=$(psql -X -v ON_ERROR_STOP=1 "$VDB" -t -f scripts/dr/verify.sql 2>/dev/null)
+          RC=$?
+          set -e
           echo "$OUT"
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::verify.sql çalıştırılamadı (psql exit $RC) — SQL hatası"
+            exit 1
+          fi
           if echo "$OUT" | grep -q '❌'; then
             echo "::error::Restore sonrası güvenlik objesi eksik/bozuk — verify.sql FAIL"
             exit 1
@@ -151,7 +375,7 @@ jobs:
           echo "✅ Tüm güvenlik kontrolleri geçti (RLS, trigger, kolon-grant)"
 
       - name: Yedeği şifrele (GPG simetrik)
-        if: success()
+        if: ${{ success() && (github.event_name != 'workflow_dispatch' || !inputs.restore_only) }}
         env:
           PASS: ${{ secrets.BACKUP_PASSPHRASE }}
         run: |
@@ -160,7 +384,7 @@ jobs:
           rm -f out/*.dump   # şifresiz olanı sil — sadece .gpg kalsın
 
       - name: Şifreli yedeği sakla (90 gün)
-        if: success()
+        if: ${{ success() && (github.event_name != 'workflow_dispatch' || !inputs.restore_only) }}
         uses: actions/upload-artifact@v4
         with:
           name: novagross-db-backup-${{ github.run_id }}

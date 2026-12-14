@@ -123,3 +123,33 @@ test('Kolay Gelsin takip numarasıyla sorgular, iade barkodunu aynı referansla 
   assert.equal(dispatches[0].ReferenceNo, 'IADE-test')
   assert.equal(dispatches[0].CollectionType, 0)
 })
+
+test('Kolay Gelsin takip: iş emri numarası farklıysa referansla bulunur, gerçek takip no döner', async (t) => {
+  const saved = { ...process.env }
+  Object.assign(process.env, {
+    KOLAY_GELSIN_API_URL: 'https://apiintg.kolaygelsin.com',
+    KOLAY_GELSIN_API_USERNAME: 'test',
+    KOLAY_GELSIN_API_PASSWORD: 'test',
+  })
+  t.after(() => {
+    for (const name of ['KOLAY_GELSIN_API_URL', 'KOLAY_GELSIN_API_USERNAME', 'KOLAY_GELSIN_API_PASSWORD']) {
+      if (saved[name] === undefined) delete process.env[name]
+      else process.env[name] = saved[name]
+    }
+  })
+  const queries: string[] = []
+  t.mock.method(globalThis, 'fetch', async (input: URL) => {
+    if (input.pathname.endsWith('LoginAES')) return Response.json({ result: 'test-token-long-enough' })
+    queries.push(input.search)
+    if (input.searchParams.get('trackingNumber')) {
+      return Response.json({ result: { state: 111, trackingNo: 269866551070, referenceNo: 'BASKA-REF' } })
+    }
+    assert.equal(input.searchParams.get('referenceNo'), 'IADE-abc')
+    return Response.json({ result: { state: 111, trackingNo: 269866551070, referenceNo: 'IADE-abc', stateText: 'Teslim' } })
+  })
+  const tracking = await new KolayGelsinClient().trackShipment('262399881584', 'IADE-abc')
+  assert.equal(tracking.status, 'delivered')
+  assert.equal(tracking.trackingNumber, '269866551070')
+  assert.equal(queries.length, 2)
+  await assert.rejects(new KolayGelsinClient().trackShipment('262399881584'), /eşleşmedi/)
+})

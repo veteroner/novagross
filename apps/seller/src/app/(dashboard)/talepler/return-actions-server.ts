@@ -15,7 +15,7 @@ export type ReturnDecision = 'approve' | 'reject'
  * Onayda iade kargosu (best-effort) üretilir; müşteriye e-posta kuyruğa atılır.
  * Para iadesi (iyzico) admin tarafında yapılır.
  */
-export async function decideReturn(
+async function decideReturnImpl(
   requestId: string,
   decision: ReturnDecision,
   note?: string
@@ -135,7 +135,7 @@ async function loadStoreReturn(requestId: string) {
 }
 
 /** İade kargosunun durumunu kargo firmasından anlık sorgular ve kaydeder. */
-export async function refreshReturnShipment(
+async function refreshReturnShipmentImpl(
   requestId: string
 ): Promise<{ delivered: boolean; description: string }> {
   const rr = await loadStoreReturn(requestId)
@@ -157,7 +157,7 @@ export async function refreshReturnShipment(
  * Satıcı iade ürününü teslim aldığını onaylar → iyzico ile müşteriye para iadesi.
  * Yalnız iade kargosu mağazaya teslim edildiyse (return_delivered_at) yapılabilir.
  */
-export async function completeReturnRefund(
+async function completeReturnRefundImpl(
   requestId: string
 ): Promise<{ ok: true; amount: number; alreadyRefunded?: boolean }> {
   const rr = await loadStoreReturn(requestId)
@@ -211,4 +211,29 @@ export async function completeReturnRefund(
 
   revalidatePath('/talepler')
   return { ok: true, amount: result.amount, alreadyRefunded: result.alreadyRefunded }
+}
+
+// Next.js production'da server action'dan fırlatılan hata mesajını gizler;
+// kullanıcı gerçek sebebi görsün diye hatalar değer olarak döndürülür.
+type ActionResult<T> = ({ ok: true } & T) | { ok: false; error: string }
+
+async function asResult<T>(run: () => Promise<T>): Promise<ActionResult<T>> {
+  try {
+    return { ok: true, ...(await run()) } as ActionResult<T>
+  } catch (e: any) {
+    console.error('[talepler action]', e)
+    return { ok: false, error: e?.message || 'İşlem başarısız.' }
+  }
+}
+
+export async function decideReturn(requestId: string, decision: ReturnDecision, note?: string) {
+  return asResult(() => decideReturnImpl(requestId, decision, note))
+}
+
+export async function refreshReturnShipment(requestId: string) {
+  return asResult(() => refreshReturnShipmentImpl(requestId))
+}
+
+export async function completeReturnRefund(requestId: string) {
+  return asResult(() => completeReturnRefundImpl(requestId))
 }

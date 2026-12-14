@@ -28,6 +28,7 @@ export function ReturnActions({ requestId, canDecide }: { requestId: string; can
     startTransition(async () => {
       try {
         const res = await decideReturn(requestId, decision, note)
+        if (!res.ok) throw new Error(res.error)
         if (decision === 'approve' && res.shipmentError) {
           setInfo(`İade onaylandı. İade kargo kodu oluşturulamadı: ${res.shipmentError}`)
         }
@@ -151,6 +152,7 @@ export function ApprovedReturnActions({
     startTransition(async () => {
       try {
         const res = await refreshReturnShipment(requestId)
+        if (!res.ok) throw new Error(res.error)
         setInfo(res.delivered ? 'İade ürünü mağazanıza teslim edilmiş.' : `Kargo durumu: ${res.description}`)
         router.refresh()
       } catch (err: any) {
@@ -165,6 +167,7 @@ export function ApprovedReturnActions({
     startTransition(async () => {
       try {
         const res = await completeReturnRefund(requestId)
+        if (!res.ok) throw new Error(res.error)
         setInfo(
           res.alreadyRefunded
             ? 'Bu iadenin parası zaten iade edilmiş.'

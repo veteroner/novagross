@@ -90,8 +90,8 @@ test('Kolay Gelsin takip numarasıyla sorgular, iade barkodunu aynı referansla 
   t.mock.method(globalThis, 'fetch', async (input: URL, options?: RequestInit) => {
     if (input.pathname.endsWith('LoginAES')) return Response.json({ result: 'test-token-long-enough' })
     if (input.pathname.endsWith('TRACKDELIVERY')) {
-      assert.equal(input.searchParams.get('trackingNumber'), '1234567')
-      return Response.json({ result: { state: 111, trackingNo: 1234567, updateDate: '28.11.2026 13:16:00' } })
+      assert.equal(input.searchParams.get('referenceNo'), 'NG-test')
+      return Response.json({ result: { state: 111, trackingNo: 1234567, referenceNo: 'NG-test', updateDate: '28.11.2026 13:16:00' } })
     }
     if (input.pathname.endsWith('GetCityDistricts')) {
       return Response.json({ result: { cityId: 6, districtId: 123 } })
@@ -141,7 +141,9 @@ test('Kolay Gelsin takip: iş emri numarası farklıysa referansla bulunur, ger�
   t.mock.method(globalThis, 'fetch', async (input: URL) => {
     if (input.pathname.endsWith('LoginAES')) return Response.json({ result: 'test-token-long-enough' })
     queries.push(input.search)
-    if (input.searchParams.get('trackingNumber')) {
+    assert.equal(input.searchParams.get('trackingNumber'), null)
+    if (input.searchParams.get('trackingNo')) {
+      assert.equal(input.searchParams.get('trackingNo'), '262399881584')
       return Response.json({ result: { state: 111, trackingNo: 269866551070, referenceNo: 'BASKA-REF' } })
     }
     assert.equal(input.searchParams.get('referenceNo'), 'IADE-abc')
@@ -150,6 +152,7 @@ test('Kolay Gelsin takip: iş emri numarası farklıysa referansla bulunur, ger�
   const tracking = await new KolayGelsinClient().trackShipment('262399881584', 'IADE-abc')
   assert.equal(tracking.status, 'delivered')
   assert.equal(tracking.trackingNumber, '269866551070')
-  assert.equal(queries.length, 2)
+  assert.equal(queries.length, 1)
   await assert.rejects(new KolayGelsinClient().trackShipment('262399881584'), /eşleşmedi/)
+  assert.equal(queries.length, 2)
 })

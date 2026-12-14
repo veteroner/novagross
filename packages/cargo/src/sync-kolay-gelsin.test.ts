@@ -19,9 +19,10 @@ test('İade kargosu mağazaya teslim edilince iade RPC’si delivered ile çağr
   t.mock.method(globalThis, 'fetch', async (input: URL) => {
     if (input.pathname.endsWith('LoginAES')) return Response.json({ result: 'test-token-long-enough' })
     assert.ok(input.pathname.endsWith('TRACKDELIVERY'))
-    assert.equal(input.searchParams.get('trackingNumber'), '262399881584')
+    assert.equal(input.searchParams.get('referenceNo'), 'IADE-req-1')
     return Response.json({
       result: {
+        referenceNo: 'IADE-req-1',
         state: 111,
         stateText: 'Teslim Edildi',
         trackingNo: 262399881584,

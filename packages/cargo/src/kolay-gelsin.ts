@@ -387,23 +387,32 @@ export class KolayGelsinClient {
   }
 
   async trackShipment(trackingNumber: string, referenceNo?: string): Promise<UnifiedTrackingResponse> {
-    const query = new URLSearchParams({ trackingNumber })
-    let result
+    // İş emri oluşturulurken dönen numara, kargo şubeye verilince Kolay Gelsin'in
+    // atadığı takip numarasından farklı olabiliyor. Bu yüzden gönderi, kayıtlı numara
+    // ya da bizim referansımız (NG-…, IADE-…) eşleşirse kabul edilir ve gerçek
+    // takip numarası döndürülür.
+    const matches = (row: JsonObject) =>
+      str(field(row, 'trackingNo') ?? field(row, 'trackingNumber')) === trackingNumber ||
+      (Boolean(referenceNo) && str(field(row, 'referenceNo')) === referenceNo)
+    let result: JsonObject | undefined
     try {
-      result = await this.cargo(`TRACKDELIVERY?${query}`)
+      result = await this.cargo(`TRACKDELIVERY?${new URLSearchParams({ trackingNumber })}`)
     } catch (error) {
       if (!referenceNo || !(error instanceof CargoRejected) || error.step !== 'takip') throw error
+    }
+    if ((!result || !matches(result)) && referenceNo) {
       result = await this.cargo(`TRACKDELIVERY?${new URLSearchParams({ referenceNo })}`)
     }
-    if (str(field(result, 'trackingNo') ?? field(result, 'trackingNumber')) !== trackingNumber) {
+    if (!result || !matches(result)) {
       throw new Error('Kolay Gelsin takip numarası bu siparişle eşleşmedi.')
     }
+    const actualTrackingNumber = str(field(result, 'trackingNo') ?? field(result, 'trackingNumber')) || trackingNumber
     const code = Number(field(result, 'state'))
     const entries = field(result, 'statusHistories')
     return {
       success: Number.isFinite(code) && code > 0,
       provider: 'kolaygelsin',
-      trackingNumber,
+      trackingNumber: actualTrackingNumber,
       status: status(code),
       statusDescription: str(field(result, 'stateText')) || 'Gönderi durumu alınamadı',
       estimatedDelivery: str(field(result, 'deliveryPlannedDate')) || undefined,

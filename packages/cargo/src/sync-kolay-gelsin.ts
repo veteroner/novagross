@@ -12,7 +12,8 @@ async function trackKolayGelsin(trackingNumber: string, referenceNo: string) {
   const tracking = await kolayGelsin.trackShipment(trackingNumber, referenceNo)
   if (!tracking.success) throw new Error(tracking.statusDescription)
   const status = shipmentStatuses[tracking.status]
-  if (!status) return { status: null, description: tracking.statusDescription }
+  const actualTrackingNumber = tracking.trackingNumber
+  if (!status) return { status: null, description: tracking.statusDescription, trackingNumber: actualTrackingNumber }
 
   const eventDates = tracking.history
     .flatMap(event => {
@@ -23,7 +24,7 @@ async function trackKolayGelsin(trackingNumber: string, referenceNo: string) {
   const statusDate = eventDates.filter(event => event.status === tracking.status).at(-1)?.date
     || kolayGelsinEventDate(tracking.updatedAt ?? '')
   const shippedAt = eventDates.find(event => ['in_transit', 'out_for_delivery'].includes(event.status))?.date
-  return { status, description: tracking.statusDescription, statusDate, shippedAt: shippedAt ?? null }
+  return { status, description: tracking.statusDescription, statusDate, shippedAt: shippedAt ?? null, trackingNumber: actualTrackingNumber }
 }
 
 export async function syncKolayGelsinShipment(
@@ -56,6 +57,7 @@ export async function syncKolayGelsinReturnShipment(
       .update({ return_shipment_status_text: tracked.description.slice(0, 200) })
       .eq('id', request.id)
       .is('return_shipment_status', null)
+    await keepReturnTrackingNumber(service, request, tracked.trackingNumber)
     return { changed: false, status: null, description: tracked.description }
   }
   const { data, error } = await service.rpc('sync_kolay_gelsin_return_shipment', {
@@ -67,5 +69,18 @@ export async function syncKolayGelsinReturnShipment(
     p_description: tracked.description,
   })
   if (error) throw new Error(error.message)
+  await keepReturnTrackingNumber(service, request, tracked.trackingNumber)
   return { changed: data === true, status: tracked.status, description: tracked.description }
+}
+
+async function keepReturnTrackingNumber(
+  service: any,
+  request: { id: string; return_tracking_number: string },
+  actual: string,
+) {
+  if (actual === request.return_tracking_number) return
+  await service.from('return_requests')
+    .update({ return_tracking_number: actual })
+    .eq('id', request.id)
+    .eq('return_tracking_number', request.return_tracking_number)
 }

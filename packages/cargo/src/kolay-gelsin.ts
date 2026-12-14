@@ -216,6 +216,14 @@ export class KolayGelsinClient {
         this.unconfirmedLogin = true
         return raw
       }
+      const tracked = record(field(envelope, 'result'))
+      if (step === 'takip' && !options.body && !str(field(envelope, 'exceptionMessage')) &&
+          Number(field(tracked, 'state')) > 0 && str(field(tracked, 'trackingNo') ?? field(tracked, 'trackingNumber'))) {
+        // Servis anomalisi: TRACKDELIVERY geçerli gönderi kaydını IsSuccessful=false ile dönebiliyor.
+        // Hata mesajı yoksa ve kayıt durum + takip numarası taşıyorsa kabul edilir; eşleşme trackShipment'te doğrulanır.
+        console.warn(`[kolaygelsin] ${step}: IsSuccessful=false ama gönderi kaydı döndü; kayıt kullanılıyor.`)
+        return tracked
+      }
       console.error(`[kolaygelsin] ${step} reddedildi:`, redactedBody(text))
       throw new CargoRejected(`Kolay Gelsin ${step} isteğini kabul etmedi${carrierMessage(envelope, text)}.`, step)
     }

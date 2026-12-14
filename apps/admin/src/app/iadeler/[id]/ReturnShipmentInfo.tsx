@@ -10,12 +10,16 @@ export function ReturnShipmentInfo({
   trackingNumber,
   trackingUrl,
   error,
+  shipmentStatusText,
+  deliveredAt,
 }: {
   requestId: string
   carrierCode?: string | null
   trackingNumber?: string | null
   trackingUrl?: string | null
   error?: string | null
+  shipmentStatusText?: string | null
+  deliveredAt?: string | null
 }) {
   const router = useRouter()
   const [submitting, setSubmitting] = useState(false)
@@ -54,6 +58,7 @@ export function ReturnShipmentInfo({
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || 'Durum sorgulanamadı')
       setStatusInfo(data.status)
+      router.refresh()
     } catch (e: any) {
       setMsg(e.message)
     } finally {
@@ -74,6 +79,12 @@ export function ReturnShipmentInfo({
             </p>
             <p>
               <strong>Takip No:</strong> <span className="font-mono">{trackingNumber}</span>
+            </p>
+            <p>
+              <strong>Kargo durumu:</strong>{' '}
+              {deliveredAt
+                ? `Mağazaya teslim edildi (${new Date(deliveredAt).toLocaleString('tr-TR', { timeZone: 'Europe/Istanbul' })})`
+                : shipmentStatusText || 'Henüz kargo hareketi yok'}
             </p>
             {trackingUrl ? (
               <a

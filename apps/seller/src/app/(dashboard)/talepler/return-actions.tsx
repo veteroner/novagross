@@ -3,8 +3,8 @@
 import { useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 import { Button } from '@novagross/ui'
-import { Loader2, CheckCircle, X } from 'lucide-react'
-import { decideReturn } from './return-actions-server'
+import { Loader2, CheckCircle, X, RefreshCw, PackageCheck } from 'lucide-react'
+import { completeReturnRefund, decideReturn, refreshReturnShipment } from './return-actions-server'
 
 export function ReturnActions({ requestId, canDecide }: { requestId: string; canDecide: boolean }) {
   const router = useRouter()
@@ -106,10 +106,134 @@ export function ReturnActions({ requestId, canDecide }: { requestId: string; can
       </div>
       {mode === 'approve' && (
         <p className="text-xs text-gray-500">
-          Onaylayınca müşteri için MNG iade kargo kodu oluşturulur; ödeme iadesi Novagross
-          tarafından yapılır.
+          Onaylayınca müşteri için iade kargo kodu oluşturulur. Ürün mağazanıza geri ulaşınca
+          buradan teslim aldığınızı onaylayıp para iadesini başlatırsınız.
         </p>
       )}
+    </div>
+  )
+}
+
+/**
+ * Onaylanmış iade: iade kargosu durumu + "teslim aldım, para iadesi yap".
+ * Para iadesi butonu yalnızca iade kargosu mağazaya teslim edildiyse aktiftir.
+ */
+export function ApprovedReturnActions({
+  requestId,
+  canDecide,
+  canRefreshTracking,
+  delivered,
+  refundAmount,
+}: {
+  requestId: string
+  canDecide: boolean
+  canRefreshTracking: boolean
+  delivered: boolean
+  refundAmount: number
+}) {
+  const router = useRouter()
+  const [isPending, startTransition] = useTransition()
+  const [error, setError] = useState<string | null>(null)
+  const [info, setInfo] = useState<string | null>(null)
+  const [confirming, setConfirming] = useState(false)
+
+  if (!canDecide) {
+    return (
+      <p className="mt-3 text-xs text-gray-500">
+        Para iadesini mağaza sahibi veya yöneticisi onaylayabilir.
+      </p>
+    )
+  }
+
+  const refresh = () => {
+    setError(null)
+    setInfo(null)
+    startTransition(async () => {
+      try {
+        const res = await refreshReturnShipment(requestId)
+        setInfo(res.delivered ? 'İade ürünü mağazanıza teslim edilmiş.' : `Kargo durumu: ${res.description}`)
+        router.refresh()
+      } catch (err: any) {
+        setError(err?.message ?? 'Kargo durumu alınamadı.')
+      }
+    })
+  }
+
+  const refund = () => {
+    setError(null)
+    setInfo(null)
+    startTransition(async () => {
+      try {
+        const res = await completeReturnRefund(requestId)
+        setInfo(
+          res.alreadyRefunded
+            ? 'Bu iadenin parası zaten iade edilmiş.'
+            : `${res.amount.toFixed(2)} ₺ müşterinin kartına iade edildi.`
+        )
+        setConfirming(false)
+        router.refresh()
+      } catch (err: any) {
+        setError(err?.message ?? 'Para iadesi yapılamadı.')
+      }
+    })
+  }
+
+  return (
+    <div className="space-y-2 mt-3">
+      {error && (
+        <div className="text-xs text-red-600 bg-red-50 border border-red-200 rounded px-2 py-1">{error}</div>
+      )}
+      {info && (
+        <div className="text-xs text-green-700 bg-green-50 border border-green-200 rounded px-2 py-1">{info}</div>
+      )}
+      <div className="flex flex-wrap items-center gap-2">
+        {confirming ? (
+          <>
+            <Button
+              size="sm"
+              style={{ backgroundColor: '#16A34A' }}
+              className="text-white"
+              onClick={refund}
+              disabled={isPending}
+            >
+              {isPending ? <Loader2 className="h-3 w-3 animate-spin mr-1" /> : null}
+              Evet, {refundAmount.toFixed(2)} ₺ iade et
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => setConfirming(false)} disabled={isPending}>
+              Vazgeç
+            </Button>
+          </>
+        ) : (
+          <>
+            <Button
+              size="sm"
+              style={delivered ? { backgroundColor: '#16A34A' } : undefined}
+              className={delivered ? 'text-white' : ''}
+              variant={delivered ? 'default' : 'outline'}
+              onClick={() => setConfirming(true)}
+              disabled={isPending || !delivered}
+            >
+              <PackageCheck className="h-3 w-3 mr-1" />
+              Ürünü Teslim Aldım · İadeyi Onayla
+            </Button>
+            {canRefreshTracking && !delivered && (
+              <Button size="sm" variant="outline" onClick={refresh} disabled={isPending}>
+                {isPending ? (
+                  <Loader2 className="h-3 w-3 animate-spin mr-1" />
+                ) : (
+                  <RefreshCw className="h-3 w-3 mr-1" />
+                )}
+                Kargo Durumunu Yenile
+              </Button>
+            )}
+          </>
+        )}
+      </div>
+      <p className="text-xs text-gray-500">
+        {delivered
+          ? 'Ürünü kontrol ettikten sonra onaylayın; tutar müşterinin kartına iyzico üzerinden iade edilir. Bu işlem geri alınamaz.'
+          : 'İade kargosu mağazanıza teslim edildiğinde bu buton aktif olur.'}
+      </p>
     </div>
   )
 }

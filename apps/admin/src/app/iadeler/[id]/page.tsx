@@ -280,6 +280,8 @@ export default async function ReturnDetailPage({ params }: { params: { id: strin
           trackingNumber={r.return_tracking_number}
           trackingUrl={r.return_tracking_url}
           error={r.return_shipment_error}
+          shipmentStatusText={r.return_shipment_status_text}
+          deliveredAt={r.return_delivered_at}
         />
       ) : null}
 

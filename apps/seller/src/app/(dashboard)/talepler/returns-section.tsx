@@ -1,7 +1,7 @@
 import Link from 'next/link'
 import { Card, Badge, EmptyState, TabBar, type TabItem } from '@novagross/ui'
 import { RotateCcw, Package, Truck } from 'lucide-react'
-import { ReturnActions } from './return-actions'
+import { ApprovedReturnActions, ReturnActions } from './return-actions'
 
 type ReturnFilter = 'pending' | 'approved' | 'rejected' | 'refunded' | 'all'
 
@@ -87,6 +87,8 @@ export async function ReturnsSection({
       `id, status, reason, reason_category, customer_note, quantity, refund_amount,
        created_at, reviewed_at, rejection_reason, admin_note,
        return_tracking_number, return_tracking_url, return_shipment_error,
+       return_carrier_code, return_shipment_status, return_shipment_status_text, return_delivered_at,
+       refunded_at,
        order:order_id ( order_number, shipping_address ),
        order_item:order_item_id ( name, price, quantity )`
     )
@@ -199,7 +201,36 @@ export async function ReturnsSection({
                 </div>
               )}
 
+              {r.status === 'approved' && r.return_tracking_number && (
+                <div className="mt-1 text-sm text-gray-700">
+                  Kargo durumu:{' '}
+                  {r.return_delivered_at ? (
+                    <span className="text-green-700 font-medium">
+                      Mağazanıza teslim edildi ({formatDate(r.return_delivered_at)})
+                    </span>
+                  ) : (
+                    <span className="text-gray-600">
+                      {r.return_shipment_status_text || 'Müşterinin ürünü kargoya vermesi bekleniyor'}
+                    </span>
+                  )}
+                </div>
+              )}
+              {r.status === 'refunded' && r.refunded_at && (
+                <p className="mt-1 text-sm text-green-700">
+                  Para iadesi yapıldı: {formatDate(r.refunded_at)}
+                </p>
+              )}
+
               {r.status === 'pending' && <ReturnActions requestId={r.id} canDecide={canDecide} />}
+              {r.status === 'approved' && r.return_tracking_number && (
+                <ApprovedReturnActions
+                  requestId={r.id}
+                  canDecide={canDecide}
+                  canRefreshTracking={r.return_carrier_code === 'kolaygelsin'}
+                  delivered={Boolean(r.return_delivered_at)}
+                  refundAmount={Number(r.refund_amount ?? 0)}
+                />
+              )}
             </Card>
           )
         })

@@ -45,6 +45,8 @@ export default async function MyReturnsPage({
       return_tracking_url,
       return_label_url,
       return_barcode_data,
+      return_shipment_status_text,
+      return_delivered_at,
       orders (
         order_number
       ),
@@ -147,11 +149,21 @@ export default async function MyReturnsPage({
                           Takip No:{' '}
                           <span className="font-mono">{r.return_tracking_number}</span>
                         </p>
+                        <p className="text-sm mt-1">
+                          Kargo durumu:{' '}
+                          {r.status === 'refunded'
+                            ? 'Satıcıya ulaştı, para iadeniz yapıldı'
+                            : r.return_delivered_at
+                              ? `Satıcıya ulaştı (${formatDate(r.return_delivered_at)}) — para iadeniz satıcı kontrolünden sonra yapılacak`
+                              : r.return_shipment_status_text || 'Kargoya verilmesi bekleniyor'}
+                        </p>
+                        {r.status === 'approved' && (
                         <ReturnLabelButton
                           returnId={r.id}
                           barcodeData={r.return_barcode_data}
                           labelUrl={r.return_label_url}
                         />
+                        )}
                       </div>
                     ) : null}
                   </div>

@@ -406,4 +406,4 @@ export {
 export type { StructuredAddress, AddressLike } from './address-format'
 export { generateReturnShipment } from './return-shipment'
 
-export { syncKolayGelsinShipment } from './sync-kolay-gelsin'
+export { syncKolayGelsinShipment, syncKolayGelsinReturnShipment } from './sync-kolay-gelsin'
